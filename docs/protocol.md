@@ -21,9 +21,22 @@ All characteristic UUIDs share that base and change the first field:
 | `0009` | Test notifications                | Notify                 |
 | `000a` | Test indications                  | Indicate               |
 | `000b` | Multi-property value              | Read, write, notify    |
+| `000f` | Telemetry (see section 5)         | Read                   |
 
 For example, the notification UUID is
 `7e570009-7e57-4e57-8e57-7e5700000001`.
+
+The deterministic value characteristic (`0004`) carries two descriptors: a
+User Description reading `Deterministic read value`, and a custom descriptor
+`000e` that can be read and written. Its reset value is UTF-8
+`HIL-DESCRIPTOR-V1`.
+
+Two more services are absent by default and added only on request:
+
+| Service | Characteristics | Added by |
+| ------- | --------------- | -------- |
+| Auxiliary, `000c` | `000d`, read-only, returns `AUXILIARY-V1` | Opcodes `0b` and `0c` |
+| HID over GATT, `0x1812` | HID Information and Report Map, read-only | Opcode `17` |
 
 ## 2. Control commands
 
@@ -44,26 +57,26 @@ UART-only opcode `fe` with no payload returns `HIL <id> TELEMETRY <hex>`,
 where the hex encodes the same 36 bytes as the BLE telemetry characteristic.
 It can be read with no BLE connection.
 
-| Opcode | Name                | Payload                                      | Effect                                             |
-| ------ | ------------------- | -------------------------------------------- | -------------------------------------------------- |
-| `01`   | Reset               | None                                         | Restore values and counters; cancel scheduled work |
-| `02`   | Set read value      | Arbitrary bytes                              | Replace the deterministic read value               |
-| `03`   | Notify              | Arbitrary bytes                              | Emit one notification with exactly this payload    |
-| `04`   | Indicate            | Arbitrary bytes                              | Emit one indication with exactly this payload      |
-| `05`   | Disconnect          | Delay in milliseconds, `uint16`              | Peripheral-initiated disconnect after the delay    |
-| `06`   | Notification burst  | Count, size, interval; three `uint16` values | Emit sequenced notifications                       |
-| `07`   | Arm read fault      | ATT error, delay, disconnect delay           | Alter the next deterministic-value read            |
-| `08`   | Arm write fault     | ATT error, delay, disconnect delay           | Alter the next write-with-response                 |
-| `09`   | Notification script | Size, interval, count, sequence numbers      | Emit caller-selected application sequence numbers  |
-| `0a`   | Notify on subscribe | None                                         | Emit `CCC-ENABLED` from the next notification CCC enable callback |
-| `0b`   | Set auxiliary service | One byte: `00` disabled or `01` enabled    | Dynamically remove or add the auxiliary GATT service |
-| `0c`   | Schedule auxiliary service | Enabled byte and delay, `uint16`        | Change the auxiliary service after the requested delay |
-| `0d`   | Arm CCC delay       | Delay in milliseconds, `uint16`              | Delay the next notification CCC callback             |
+| Opcode | Name | Payload | Effect |
+| --- | --- | --- | --- |
+| `01` | Reset | None | Restore values and counters; cancel scheduled work |
+| `02` | Set read value | Arbitrary bytes | Replace the deterministic read value |
+| `03` | Notify | Arbitrary bytes | Emit one notification with exactly this payload |
+| `04` | Indicate | Arbitrary bytes | Emit one indication with exactly this payload |
+| `05` | Disconnect | Delay in milliseconds, `uint16` | Peripheral-initiated disconnect after the delay |
+| `06` | Notification burst | Count, size, interval; three `uint16` values | Emit sequenced notifications |
+| `07` | Arm read fault | ATT error, delay, disconnect delay | Alter the next deterministic-value read |
+| `08` | Arm write fault | ATT error, delay, disconnect delay | Alter the next write-with-response |
+| `09` | Notification script | Size, interval, count, sequence numbers | Emit caller-selected application sequence numbers |
+| `0a` | Notify on subscribe | None | Emit `CCC-ENABLED` from the next notification CCC enable callback |
+| `0b` | Set auxiliary service | One byte: `00` disabled or `01` enabled | Dynamically remove or add the auxiliary GATT service |
+| `0c` | Schedule auxiliary service | Enabled byte and delay, `uint16` | Change the auxiliary service after the requested delay |
+| `0d` | Arm CCC delay | Delay in milliseconds, `uint16` | Delay the next notification CCC callback |
 | `0e` | Arm descriptor read fault | Same five-byte fault payload | Alter the next descriptor read |
 | `0f` | Arm descriptor write fault | Same five-byte fault payload | Alter the next descriptor write |
 | `10` | Indicate on subscribe | None | Send `IND-CCC-ENABLED` inside the next indication CCC-enable callback |
 | `11` | Indication scenario | Action byte: 1 disconnect, 2 reboot, 3 competing send | Queue `IND-FIRST`, then act before this RX callback can process its confirmation |
-| `12` | Arm CCC fault | Action (1 disconnect, 2 reboot), trigger delay `uint16`, callback delay `uint16` | One-shot fault starts inside the next notification CCC callback, not during setup |
+| `12` | Arm CCC fault | Action (1 disconnect, 2 reboot), trigger delay `uint16`, callback delay `uint16` | One-shot fault that starts inside the next notification CCC callback |
 | `13` | Set long value | Length `uint16`, 0..512 | Fill the read value with byte `index & 0xff` without sending a large control write |
 | `14` | Notification pressure | None | Attempt 128 notification sends with completion callbacks in one system-workqueue invocation |
 | `15` | Arm next connection fault | Delay `uint16` | One-shot plan survives host disconnect and starts its disconnect timer inside the next connection callback |
@@ -126,22 +139,26 @@ The state characteristic returns 16 bytes:
 
 ## 4. Reset state
 
-- Read value: UTF-8 `HIL-READ-V1`
+- Read value: UTF-8 `HIL-READ-V1`, which also undoes a long value (`13`)
 - Multi-property value: UTF-8 `MULTI-V1`
+- Custom descriptor value: UTF-8 `HIL-DESCRIPTOR-V1`
 - Write mirrors: empty
 - Write counters: zero
-- Scheduled disconnect and burst work: cancelled
-- Armed read and write faults: cleared
-- Notify-on-subscribe plan: cleared
+- Scheduled disconnect, burst, reboot and notification-pressure work: cancelled
+- Armed faults: cleared, covering reads, writes, descriptor reads and writes,
+  the CCC fault (`12`), the next-connection fault (`15`) and the
+  service-declaration fault (`16`)
+- Notify-on-subscribe and indicate-on-subscribe plans: cleared
+- Armed CCC delay: cleared
+- Auxiliary service: removed through delayed work
 - HID service: removed
 - Bonding: refused again; existing bonds are deleted, which drops a connection to a bonded peer
 - Advertising pause: ended; advertising resumes at once when not connected
-- Auxiliary service: removed through delayed work
-- Armed CCC delay: cleared
+- Telemetry event counters: zero (see section 5 for what is kept)
 
 CCC flags continue to reflect the active connection because reset does not unsubscribe the client.
 
-## 5. Revision 2 telemetry and long values
+## 5. Telemetry and long values
 
 The read-only telemetry characteristic is `7e57000f-7e57-4e57-8e57-7e5700000001`.
 It returns 36 bytes, all integers little-endian:
@@ -175,16 +192,16 @@ armed plan per reset.
 
 Reset clears the event counters and fault plans, but never clears an indication
 pending flag while Zephyr still owns its parameters. Only the indication destroy
-callback releases that ownership. The boot count is diagnostic, not persistent
-storage: it is not guaranteed to survive power loss or reflashing.
+callback releases that ownership. The boot count survives a software reboot
+only. Power loss or reflashing can reset it.
 
-Read values now accept up to 512 bytes. The write-with-response value and its
+Read values accept up to 512 bytes. The write-with-response value and its
 mirror have a deliberately smaller 384-byte limit, allowing a valid 385-byte
 ATT write to demonstrate peripheral rejection without exceeding the protocol's
 512-byte limit. The telemetry counter proves that rejection reached the fixture.
 The write-with-response
-characteristic validates Prepare Writes without modifying the mirror; data is
-stored only when Zephyr executes the prepared write. Notification bursts remain
+characteristic accepts Prepare Writes but changes the mirror only when Zephyr
+executes them. Notification bursts remain
 limited to 244 bytes. Oversized writes return an ATT length error.
 
 Timing sweeps use 300 ms blocked callbacks and disconnect offsets of 0, 25, 100,
@@ -192,11 +209,12 @@ and 350 ms. The timer is started by the target callback, so BLE setup latency
 does not shift the intended fault point. The 350 ms case is after callback return;
 host completion can still lose the race with transport delivery of the response.
 
-## 6. Explicit unattended limitations
+## 6. Limitations
 
-This profile does not implement SMP, encrypted attributes, persistent bonds or
-passkey control. Windows pairing consent is not automated. SMP cases are skipped
-with a reason, not counted as implemented tests.
+Pairing is opt-in (opcode `19`) and uses Just Works only: there is no
+passkey entry or out-of-band data, and no attribute requires encryption.
+Bonds are kept in RAM, so they are lost on reboot, reset (opcode `01`) or
+power loss.
 
 Windows MTU queries read local metadata, without a server callback to interrupt.
 The public host API cannot retain raw Prepare Writes to exhaust a server queue.
@@ -204,7 +222,7 @@ Successful bursts alone do not prove buffer exhaustion. The pressure command
 uses `bt_gatt_notify_cb` from the system workqueue, where resource allocation is
 nonblocking and completion callbacks cannot run until the batch returns. The
 test requires observed `-ENOMEM`, accepted sends, completion of every accepted
-send, exact received payloads, and subsequent successful notifications and GATT.
+send, exact received payloads, and successful notifications and GATT operations afterwards.
 
 The next-connection fault is armed over BLE before host disconnect. Discovery
 faults use a custom primary-service declaration read callback that delegates to

@@ -140,17 +140,21 @@ west build `
 
 ## 8. Local directory layout
 
-The setup creates the following ignored directories:
+The repository then looks like this; `.venv`, `.zephyr-workspace` and `build`
+are ignored:
 
 ```text
 universal_ble_hil_firmware/
 |-- .venv/              Python environment
 |-- .zephyr-workspace/  West workspace, Zephyr, and modules
 |-- build/              generated firmware and build state
-|-- components/
+|-- .github/            CI build and release workflow
+|-- .vscode/            editor and debugger settings
 |-- docs/
 |-- src/
 |-- CMakeLists.txt
+|-- CMakePresets.json
+|-- LICENSE
 |-- prj.conf
 `-- README.md
 ```
