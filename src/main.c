@@ -57,6 +57,7 @@ enum hil_command
     HIL_COMMAND_PAUSE_ADVERTISING = 0x18,
     HIL_COMMAND_SET_BONDING = 0x19,
     HIL_COMMAND_SET_ADVERTISING_PROFILE = 0x1a,
+    HIL_COMMAND_SET_EXTENDED_ADVERTISING = 0x1b,
 };
 
 struct hil_operation_fault
@@ -122,6 +123,23 @@ static bool hid_service_requested;
 #define HIL_ADV_FLAGS (HIL_ADV_NO_NAME | HIL_ADV_OTHER_NAME | HIL_ADV_OTHER_SERVICE | HIL_ADV_COUNTER)
 #define HIL_ADV_COUNTER_INTERVAL_MS 200
 
+/* Modes of the extended advertising command (0x1b). The extended set uses a
+ * second identity, so a host sees it as a device of its own. */
+#define HIL_EXTENDED_OFF 0
+#define HIL_EXTENDED_NONCONNECTABLE 1
+#define HIL_EXTENDED_SCANNABLE 2
+#define HIL_EXTENDED_CONNECTABLE 3
+/* Flag of the extended advertising command: append the advertising counter. */
+#define HIL_EXTENDED_COUNTER BIT(0)
+/* One extended PDU carries 191 bytes of data without chaining. Flags (3), the
+ * name (20), the manufacturer data header and prefix (6) and the counter (2)
+ * leave 160 bytes for the pattern. */
+#define HIL_EXTENDED_MAX_LENGTH 160
+/* A connectable extended set replaces the legacy one. If no host connects
+ * through it within this time, the fixture goes back to legacy advertising,
+ * so a test that stopped early does not leave it unreachable. */
+#define HIL_EXTENDED_CONNECTABLE_TIMEOUT_MS 20000
+
 static struct k_work_delayable advertising_counter_work;
 static struct k_spinlock advertising_lock;
 static int64_t advertising_pause_start_ms;
@@ -129,6 +147,18 @@ static int64_t advertising_paused_until_ms;
 static uint8_t advertising_flags;
 static uint8_t advertising_extra[4];
 static uint8_t advertising_extra_length;
+/* The requested extended set (0x1b), guarded by advertising_lock. The set
+ * itself is touched only on the system workqueue, by advertising_work and
+ * advertising_counter_work. */
+static uint8_t extended_mode;
+static uint8_t extended_flags;
+static uint8_t extended_length;
+/* Set while a host is connected through the connectable extended set. */
+static atomic_t extended_connected;
+static struct k_work_delayable extended_timeout_work;
+static atomic_t extended_starts;
+static atomic_t extended_last_error;
+static atomic_t extended_connections;
 static bool bonding_enabled;
 static uint16_t ccc_delay_ms;
 static bool indicate_on_subscribe_armed;
@@ -385,7 +415,16 @@ static void reset_state(void)
     advertising_paused_until_ms = 0;
     advertising_flags = 0;
     advertising_extra_length = 0;
+    if (extended_mode != HIL_EXTENDED_OFF)
+    {
+        resume_advertising = true;
+    }
+    extended_mode = HIL_EXTENDED_OFF;
     k_spin_unlock(&advertising_lock, advertising_key);
+    k_work_cancel_delayable(&extended_timeout_work);
+    atomic_set(&extended_starts, 0);
+    atomic_set(&extended_last_error, 0);
+    atomic_set(&extended_connections, 0);
     if (resume_advertising)
     {
         k_work_reschedule(&advertising_work, K_NO_WAIT);
@@ -480,7 +519,7 @@ static ssize_t read_hil_service(struct bt_conn *conn, const struct bt_gatt_attr 
     return bt_gatt_attr_read_service(conn, attr, buf, len, offset);
 }
 
-#define HIL_TELEMETRY_LENGTH 36
+#define HIL_TELEMETRY_LENGTH 42
 
 static void fill_telemetry(uint8_t *value)
 {
@@ -501,6 +540,9 @@ static void fill_telemetry(uint8_t *value)
     sys_put_le16(atomic_get(&disconnect_timers_armed), &value[30]);
     sys_put_le16(atomic_get(&disconnect_timers_attempted), &value[32]);
     sys_put_le16(atomic_get(&disconnect_timers_cancelled), &value[34]);
+    sys_put_le16(atomic_get(&extended_starts), &value[36]);
+    sys_put_le16((uint16_t)(int16_t)atomic_get(&extended_last_error), &value[38]);
+    sys_put_le16(atomic_get(&extended_connections), &value[40]);
 }
 
 static ssize_t read_telemetry(struct bt_conn *conn, const struct bt_gatt_attr *attr,
@@ -968,6 +1010,29 @@ static ssize_t execute_control(const uint8_t *command, uint16_t len, bool *reboo
         k_spin_unlock(&advertising_lock, key);
         break;
     }
+    case HIL_COMMAND_SET_EXTENDED_ADVERTISING:
+    {
+        if (payload_length != 3)
+        {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+        }
+        if (payload[0] > HIL_EXTENDED_CONNECTABLE ||
+            (payload[1] & ~HIL_EXTENDED_COUNTER) != 0 ||
+            payload[2] > HIL_EXTENDED_MAX_LENGTH)
+        {
+            return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+        }
+        k_work_cancel_delayable(&extended_timeout_work);
+        k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+        extended_mode = payload[0];
+        extended_flags = payload[1];
+        extended_length = payload[2];
+        k_spin_unlock(&advertising_lock, key);
+        /* Goes on air now, or at the next advertising start while a host is
+         * connected or advertising is paused. */
+        k_work_reschedule(&advertising_work, K_NO_WAIT);
+        break;
+    }
     case HIL_COMMAND_ARM_CCC_DELAY:
         if (payload_length != 2)
         {
@@ -1341,10 +1406,191 @@ static int start_advertising(void)
     return err == -EALREADY ? 0 : err;
 }
 
+/* The extended set on air and what it was built from; system workqueue only. */
+static struct bt_le_ext_adv *extended_set;
+static uint8_t extended_set_mode;
+static uint8_t extended_set_flags;
+static uint8_t extended_set_length;
+/* The identity the extended set advertises with, or a negative error. */
+static int extended_identity = -ENODEV;
+
+/* The name, then manufacturer data: company ID, contract revision, 0x01 to
+ * tell it from the legacy set, the pattern (byte i is i) and the counter. */
+static int apply_extended_data(void)
+{
+    static const char name[] = "UniversalBLE-HIL-X";
+    static uint8_t manufacturer[4 + HIL_EXTENDED_MAX_LENGTH + 2] =
+        {0x57, 0x7e, HIL_CONTRACT_REVISION, 0x01};
+    size_t length = 4 + extended_set_length;
+    for (uint8_t i = 0; i < extended_set_length; i++)
+    {
+        manufacturer[4 + i] = i;
+    }
+    if (extended_set_flags & HIL_EXTENDED_COUNTER)
+    {
+        sys_put_le16((uint16_t)(k_uptime_get() / HIL_ADV_COUNTER_INTERVAL_MS),
+                     manufacturer + length);
+        length += 2;
+    }
+    const struct bt_data data[] = {
+        BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
+        BT_DATA(BT_DATA_NAME_COMPLETE, name, sizeof(name) - 1),
+        BT_DATA(BT_DATA_MANUFACTURER_DATA, manufacturer, length),
+    };
+    /* A scannable extended set may not carry advertising data, so it sends
+     * the same fields, without the flags, as its scan response. */
+    if (extended_set_mode == HIL_EXTENDED_SCANNABLE)
+    {
+        return bt_le_ext_adv_set_data(extended_set, NULL, 0, &data[1], 2);
+    }
+    return bt_le_ext_adv_set_data(extended_set, data, ARRAY_SIZE(data), NULL, 0);
+}
+
+static void extended_connected_callback(struct bt_le_ext_adv *adv,
+                                        struct bt_le_ext_adv_connected_info *info)
+{
+    ARG_UNUSED(adv);
+    ARG_UNUSED(info);
+    k_work_cancel_delayable(&extended_timeout_work);
+    atomic_set(&extended_connected, 1);
+    atomic_inc(&extended_connections);
+    LOG_INF("Connected through the extended set");
+}
+
+static const struct bt_le_ext_adv_cb extended_callbacks = {
+    .connected = extended_connected_callback,
+};
+
+static void stop_extended_advertising(void)
+{
+    if (extended_set == NULL)
+    {
+        return;
+    }
+    (void)bt_le_ext_adv_stop(extended_set);
+    (void)bt_le_ext_adv_delete(extended_set);
+    extended_set = NULL;
+}
+
+/* Builds the extended set afresh from the requested mode. */
+static void start_extended_advertising(void)
+{
+    stop_extended_advertising();
+    k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+    extended_set_mode = extended_mode;
+    extended_set_flags = extended_flags;
+    extended_set_length = extended_length;
+    k_spin_unlock(&advertising_lock, key);
+    if (extended_set_mode == HIL_EXTENDED_OFF)
+    {
+        return;
+    }
+    int err = extended_identity;
+    if (err >= 0)
+    {
+        uint32_t options = BT_LE_ADV_OPT_EXT_ADV | BT_LE_ADV_OPT_USE_IDENTITY;
+        if (extended_set_mode == HIL_EXTENDED_SCANNABLE)
+        {
+            options |= BT_LE_ADV_OPT_SCANNABLE;
+        }
+        else if (extended_set_mode == HIL_EXTENDED_CONNECTABLE)
+        {
+            options |= BT_LE_ADV_OPT_CONN;
+        }
+        const struct bt_le_adv_param param = {
+            .id = (uint8_t)extended_identity,
+            .sid = 1,
+            .options = options,
+            .interval_min = BT_GAP_ADV_FAST_INT_MIN_2,
+            .interval_max = BT_GAP_ADV_FAST_INT_MAX_2,
+        };
+        err = bt_le_ext_adv_create(&param, &extended_callbacks, &extended_set);
+    }
+    if (err == 0)
+    {
+        err = apply_extended_data();
+    }
+    if (err == 0)
+    {
+        err = bt_le_ext_adv_start(extended_set, BT_LE_EXT_ADV_START_DEFAULT);
+    }
+    if (err != 0)
+    {
+        atomic_set(&extended_last_error, err);
+        LOG_ERR("Extended advertising failed (err %d)", err);
+        stop_extended_advertising();
+        return;
+    }
+    atomic_inc(&extended_starts);
+    if (extended_set_flags & HIL_EXTENDED_COUNTER)
+    {
+        k_work_reschedule(&advertising_counter_work, K_MSEC(HIL_ADV_COUNTER_INTERVAL_MS));
+    }
+    if (extended_set_mode == HIL_EXTENDED_CONNECTABLE)
+    {
+        k_work_reschedule(&extended_timeout_work,
+                          K_MSEC(HIL_EXTENDED_CONNECTABLE_TIMEOUT_MS));
+    }
+    LOG_INF("Extended advertising started (mode %u)", extended_set_mode);
+}
+
+static void extended_timeout_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (atomic_get(&extended_connected))
+    {
+        return;
+    }
+    k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+    bool expired = extended_mode == HIL_EXTENDED_CONNECTABLE;
+    if (expired)
+    {
+        extended_mode = HIL_EXTENDED_OFF;
+    }
+    k_spin_unlock(&advertising_lock, key);
+    if (expired)
+    {
+        LOG_INF("No host connected through the extended set; back to legacy");
+        k_work_reschedule(&advertising_work, K_NO_WAIT);
+    }
+}
+
+/* A second identity for the extended set: the fixture's own static random
+ * address with its lowest bit flipped, so a host can work it out. */
+static void create_extended_identity(void)
+{
+    bt_addr_le_t identity;
+    size_t count = 1;
+    bt_id_get(&identity, &count);
+    if (count == 0 || identity.type != BT_ADDR_LE_RANDOM)
+    {
+        extended_identity = -EINVAL;
+        LOG_ERR("No static random identity to derive the extended one from");
+        return;
+    }
+    identity.a.val[0] ^= 0x01;
+    extended_identity = bt_id_create(&identity, NULL);
+    if (extended_identity < 0)
+    {
+        LOG_ERR("Could not create the extended identity (err %d)", extended_identity);
+    }
+}
+
 static void advertising_counter_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
-    (void)publish_advertising_data(true);
+    k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+    bool legacy_counter = advertising_flags & HIL_ADV_COUNTER;
+    k_spin_unlock(&advertising_lock, key);
+    if (legacy_counter)
+    {
+        (void)publish_advertising_data(true);
+    }
+    if (extended_set != NULL && (extended_set_flags & HIL_EXTENDED_COUNTER))
+    {
+        (void)apply_extended_data();
+        k_work_reschedule(&advertising_counter_work, K_MSEC(HIL_ADV_COUNTER_INTERVAL_MS));
+    }
 }
 
 static void advertising_work_handler(struct k_work *work)
@@ -1365,22 +1611,39 @@ static void advertising_work_handler(struct k_work *work)
     {
         k_work_cancel_delayable(&advertising_counter_work);
         (void)bt_le_adv_stop();
+        stop_extended_advertising();
         k_work_reschedule(&advertising_work, K_MSEC(until_end));
         return;
     }
     struct bt_conn *conn = reference_active_connection();
     if (conn != NULL)
     {
+        /* Like the legacy set, the extended set advertises only without a
+         * connection. */
         bt_conn_unref(conn);
+        stop_extended_advertising();
         return;
     }
-    int err = start_advertising();
+    key = k_spin_lock(&advertising_lock);
+    bool replaces_legacy = extended_mode == HIL_EXTENDED_CONNECTABLE;
+    k_spin_unlock(&advertising_lock, key);
+    int err = 0;
+    if (replaces_legacy)
+    {
+        /* The fixture has one connection slot, so only one connectable set. */
+        (void)bt_le_adv_stop();
+    }
+    else
+    {
+        err = start_advertising();
+    }
     if (err != 0)
     {
         LOG_ERR("Failed to restart advertising (err %d); retrying", err);
         k_work_reschedule(&advertising_work, K_MSEC(250));
         return;
     }
+    start_extended_advertising();
     if (until_start > 0)
     {
         k_work_reschedule(&advertising_work, K_MSEC(until_start));
@@ -1409,6 +1672,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
         schedule_disconnect(connect_fault_delay_ms);
     }
     k_work_cancel_delayable(&advertising_counter_work);
+    k_work_reschedule(&advertising_work, K_NO_WAIT);
     LOG_INF("Connected");
 }
 
@@ -1431,6 +1695,14 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
     state.multi_notify_enabled = false;
     k_work_cancel_delayable(&burst_work);
     burst_remaining = 0;
+    /* A connectable extended set lasts until the connection made through it
+     * ends; the fixture then goes back to legacy advertising. */
+    if (atomic_cas(&extended_connected, 1, 0))
+    {
+        k_spinlock_key_t adv_key = k_spin_lock(&advertising_lock);
+        extended_mode = HIL_EXTENDED_OFF;
+        k_spin_unlock(&advertising_lock, adv_key);
+    }
     k_work_reschedule(&advertising_work, K_MSEC(100));
 }
 
@@ -1464,6 +1736,7 @@ int main(void)
     ++boot_count;
     k_work_init_delayable(&advertising_work, advertising_work_handler);
     k_work_init_delayable(&advertising_counter_work, advertising_counter_handler);
+    k_work_init_delayable(&extended_timeout_work, extended_timeout_handler);
     k_work_init_delayable(&disconnect_work, disconnect_work_handler);
     k_work_init_delayable(&reboot_work, reboot_work_handler);
     k_work_init_delayable(&pressure_work, pressure_work_handler);
@@ -1481,6 +1754,7 @@ int main(void)
     }
     bt_gatt_cb_register(&gatt_callbacks);
     bt_conn_auth_cb_register(&auth_callbacks);
+    create_extended_identity();
 
     err = start_advertising();
     if (err != 0)

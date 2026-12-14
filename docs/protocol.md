@@ -54,7 +54,7 @@ it. Acceptance does not prove a scheduled action fired.
 Unrelated output is Zephyr logging. A UART-only opcode `ff` with no payload
 returns `HIL <id> READY 2 <BLE address>`.
 UART-only opcode `fe` with no payload returns `HIL <id> TELEMETRY <hex>`,
-where the hex encodes the same 36 bytes as the BLE telemetry characteristic.
+where the hex encodes the same 42 bytes as the BLE telemetry characteristic.
 It can be read with no BLE connection.
 
 | Opcode | Name | Payload | Effect |
@@ -85,6 +85,7 @@ It can be read with no BLE connection.
 | `18` | Pause advertising | Duration `uint16`, optionally followed by start delay `uint16`, in milliseconds | Stop advertising immediately or after the delay, and resume after the pause. Reset cancels the pause |
 | `19` | Set bonding | One byte: `00` refuse or `01` accept pairing | Accept Just Works pairing and keep the bond in RAM. Off by default so the rest of the suite runs unbonded |
 | `1a` | Set advertising profile | Flags byte followed by up to four additional manufacturer bytes (two with counter enabled) | Apply on the next advertising start. `01` omits the name, `02` uses `UniversalBLE-HIL-B`, `04` advertises `7e57ff01-7e57-4e57-8e57-7e5700000001`, and `08` appends a little-endian 16-bit counter updated every 200 ms. Reset restores the default |
+| `1b` | Set extended advertising | Mode byte, flags byte, pattern length byte (0 to 160) | Add a BLE 5 extended advertising set under a second address; see below |
 
 The fault-command payload is five bytes: one ATT error byte, a `uint16`
 callback delay in milliseconds, and a `uint16` peripheral-disconnect delay. An
@@ -121,6 +122,33 @@ and returns `AUXILIARY-V1`.
 active read, write, or subscription operation. `Arm CCC delay` is one-shot and
 delays the next notification enable or disable callback.
 
+`Set extended advertising` adds a second advertising set that uses extended
+advertising PDUs, which a host sees only if it scans for extended
+advertisements. The set advertises from a second identity: the fixture's own
+static random address with the lowest bit of its last byte flipped (for
+`C0:11:22:33:44:55`, `C0:11:22:33:44:54`). The two sets share one GATT
+database. Like the legacy set, the extended set advertises only while no host
+is connected, so a mode set over BLE goes on air after the host disconnects.
+
+| Mode | Effect |
+| ---- | ------ |
+| `00` | No extended set (the reset state) |
+| `01` | Non-connectable, non-scannable; the data is in the advertisement |
+| `02` | Scannable; the data is only in the scan response, as BLE 5 requires of a scannable extended set |
+| `03` | Connectable; replaces the legacy set until a host connects through it and that connection ends, or until 20 s pass without one |
+
+The data is the name `UniversalBLE-HIL-X` and manufacturer data: company ID
+`57 7e`, contract revision `02`, `01` (to tell it from the legacy `00`), then
+the pattern, whose byte `i` is `i`. The pattern length is 0 to 160 bytes. The
+set always sends extended PDUs; from 6 bytes up the data would not fit in a
+legacy one in any mode, so a host that reports it all received it extended. Flag `01`
+appends the same little-endian counter as `Set advertising profile`: uptime
+in 200 ms steps, so both sets carry the same value at any moment.
+
+Mode `03` exists because a connectable extended set and the connectable legacy
+set would need two connection slots, and the fixture has one. While it is
+active, the fixture can only be reached at the extended address.
+
 ## 3. State value
 
 The state characteristic returns 16 bytes:
@@ -153,7 +181,9 @@ The state characteristic returns 16 bytes:
 - Auxiliary service: removed through delayed work
 - HID service: removed
 - Bonding: refused again; existing bonds are deleted, which drops a connection to a bonded peer
-- Advertising pause: ended; advertising resumes at once when not connected
+- Advertising pause: ended, and a scheduled one cancelled; advertising resumes at once when not connected
+- Advertising profile: the default name, service UUID and manufacturer data
+- Extended advertising: off, with its three telemetry counters zero
 - Telemetry event counters: zero (see section 5 for what is kept)
 
 CCC flags continue to reflect the active connection because reset does not unsubscribe the client.
@@ -161,7 +191,7 @@ CCC flags continue to reflect the active connection because reset does not unsub
 ## 5. Telemetry and long values
 
 The read-only telemetry characteristic is `7e57000f-7e57-4e57-8e57-7e5700000001`.
-It returns 36 bytes, all integers little-endian:
+It returns 42 bytes, all integers little-endian:
 
 | Offset | Type | Meaning |
 | ------ | ---- | ------- |
@@ -182,6 +212,9 @@ It returns 36 bytes, all integers little-endian:
 | 30 | uint16 | Disconnect timers armed since reset |
 | 32 | uint16 | Disconnect timer attempts on the retained original connection |
 | 34 | uint16 | Disconnect timers cancelled before execution |
+| 36 | uint16 | Extended advertising set starts since reset |
+| 38 | int16 | Last extended advertising error since reset (a negative errno), or 0 |
+| 40 | uint16 | Connections made through the extended set since reset |
 
 Disconnect timers retain the connection that was active when armed. Closing
 that link cancels its pending timer; work already executing can only target its
