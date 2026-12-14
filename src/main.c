@@ -57,6 +57,7 @@ enum hil_command
     HIL_COMMAND_PAUSE_ADVERTISING = 0x18,
     HIL_COMMAND_SET_BONDING = 0x19,
     HIL_COMMAND_SET_ADVERTISING_PROFILE = 0x1a,
+    HIL_COMMAND_SET_DUPLICATE_UUID_SERVICE = 0x1c,
 };
 
 struct hil_operation_fault
@@ -115,6 +116,9 @@ static bool notify_on_subscribe_armed;
 static bool auxiliary_service_requested;
 static struct k_work_delayable hid_service_work;
 static bool hid_service_requested;
+static struct k_work_delayable duplicate_uuid_service_work;
+static bool duplicate_uuid_service_requested;
+
 #define HIL_ADV_NO_NAME BIT(0)
 #define HIL_ADV_OTHER_NAME BIT(1)
 #define HIL_ADV_OTHER_SERVICE BIT(2)
@@ -271,6 +275,66 @@ static void hid_service_work_handler(struct k_work *work)
     }
 }
 
+static ssize_t read_duplicate_a(struct bt_conn *conn,
+                                const struct bt_gatt_attr *attr, void *buf,
+                                uint16_t len, uint16_t offset)
+{
+    static const uint8_t value[] = "DUPLICATE-A";
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, value,
+                             sizeof(value) - 1);
+}
+
+static ssize_t read_duplicate_b(struct bt_conn *conn,
+                                const struct bt_gatt_attr *attr, void *buf,
+                                uint16_t len, uint16_t offset)
+{
+    static const uint8_t value[] = "DUPLICATE-B";
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, value,
+                             sizeof(value) - 1);
+}
+
+/* A second instance of the HIL service UUID, holding two instances of the
+ * deterministic-value characteristic UUID, each with its own User
+ * Description. Legal but hostile: a client that keys services or
+ * characteristics by UUID alone confuses them (opcode 0x1c). */
+static struct bt_gatt_attr duplicate_uuid_service_attrs[] = {
+    BT_GATT_PRIMARY_SERVICE(&service_uuid),
+    BT_GATT_CHARACTERISTIC(&read_uuid.uuid, BT_GATT_CHRC_READ,
+                           BT_GATT_PERM_READ, read_duplicate_a, NULL, NULL),
+    BT_GATT_DESCRIPTOR(BT_UUID_GATT_CUD, BT_GATT_PERM_READ,
+                       bt_gatt_attr_read_cud, NULL, "Duplicate A"),
+    BT_GATT_CHARACTERISTIC(&read_uuid.uuid, BT_GATT_CHRC_READ,
+                           BT_GATT_PERM_READ, read_duplicate_b, NULL, NULL),
+    BT_GATT_DESCRIPTOR(BT_UUID_GATT_CUD, BT_GATT_PERM_READ,
+                       bt_gatt_attr_read_cud, NULL, "Duplicate B"),
+};
+
+static struct bt_gatt_service duplicate_uuid_service =
+    BT_GATT_SERVICE(duplicate_uuid_service_attrs);
+
+static void duplicate_uuid_service_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    bool registered = bt_gatt_service_is_registered(&duplicate_uuid_service);
+    int err = 0;
+
+    if (duplicate_uuid_service_requested && !registered)
+    {
+        err = bt_gatt_service_register(&duplicate_uuid_service);
+    }
+    else if (!duplicate_uuid_service_requested && registered)
+    {
+        err = bt_gatt_service_unregister(&duplicate_uuid_service);
+    }
+
+    if (err != 0)
+    {
+        LOG_ERR("Failed to %s duplicate-UUID service (err %d)",
+                duplicate_uuid_service_requested ? "register" : "unregister",
+                err);
+    }
+}
+
 /* Pairing is refused unless a test enabled it, so the rest of the suite runs
  * against an unbonded peripheral. Just Works: no passkey, no user prompt on
  * the fixture. Bonds live in RAM only and are cleared by reset. */
@@ -372,6 +436,7 @@ static void reset_state(void)
     notify_on_subscribe_armed = false;
     auxiliary_service_requested = false;
     hid_service_requested = false;
+    duplicate_uuid_service_requested = false;
     bonding_enabled = false;
     /* Removing a bond also drops a connection to that peer, so only when
      * there is one: reset otherwise keeps the active connection. */
@@ -820,7 +885,11 @@ static ssize_t execute_control(const uint8_t *command, uint16_t len, bool *reboo
     {
     case HIL_COMMAND_RESET:
         reset_state();
+        /* The dynamic services are removed from delayed work, as their
+         * commands do. */
         k_work_reschedule(&auxiliary_service_work, K_MSEC(25));
+        k_work_reschedule(&hid_service_work, K_MSEC(25));
+        k_work_reschedule(&duplicate_uuid_service_work, K_MSEC(25));
         break;
     case HIL_COMMAND_SET_READ_VALUE:
         if (payload_length > HIL_MAX_VALUE_LENGTH)
@@ -927,6 +996,14 @@ static ssize_t execute_control(const uint8_t *command, uint16_t len, bool *reboo
         }
         hid_service_requested = payload[0] != 0;
         k_work_reschedule(&hid_service_work, K_MSEC(25));
+        break;
+    case HIL_COMMAND_SET_DUPLICATE_UUID_SERVICE:
+        if (payload_length != 1 || payload[0] > 1)
+        {
+            return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+        }
+        duplicate_uuid_service_requested = payload[0] != 0;
+        k_work_reschedule(&duplicate_uuid_service_work, K_MSEC(25));
         break;
     case HIL_COMMAND_SET_BONDING:
         if (payload_length != 1 || payload[0] > 1)
@@ -1471,6 +1548,8 @@ int main(void)
     k_work_init_delayable(&auxiliary_service_work,
                           auxiliary_service_work_handler);
     k_work_init_delayable(&hid_service_work, hid_service_work_handler);
+    k_work_init_delayable(&duplicate_uuid_service_work,
+                          duplicate_uuid_service_work_handler);
     reset_state();
 
     int err = bt_enable(NULL);

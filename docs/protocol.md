@@ -72,6 +72,7 @@ It can be read with no BLE connection.
 | `18` | Pause advertising | Duration `uint16`, optionally followed by start delay `uint16`, in milliseconds | Stop advertising immediately or after the delay, and resume after the pause. Reset cancels the pause |
 | `19` | Set bonding | One byte: `00` refuse or `01` accept pairing | Accept Just Works pairing and keep the bond in RAM. Off by default so the rest of the suite runs unbonded |
 | `1a` | Set advertising profile | Flags byte followed by up to four additional manufacturer bytes (two with counter enabled) | Apply on the next advertising start. `01` omits the name, `02` uses `UniversalBLE-HIL-B`, `04` advertises `7e57ff01-7e57-4e57-8e57-7e5700000001`, and `08` appends a little-endian 16-bit counter updated every 200 ms. Reset restores the default |
+| `1c` | Set duplicate-UUID service | One byte: `00` removed or `01` added | Dynamically add or remove a second service with the HIL service UUID; see below |
 
 The fault-command payload is five bytes: one ATT error byte, a `uint16`
 callback delay in milliseconds, and a `uint16` peripheral-disconnect delay. An
@@ -108,6 +109,14 @@ and returns `AUXILIARY-V1`.
 active read, write, or subscription operation. `Arm CCC delay` is one-shot and
 delays the next notification enable or disable callback.
 
+`Set duplicate-UUID service` adds a second instance of the HIL service UUID.
+It holds two readable characteristics that share the deterministic-value UUID
+(`0004`): the first returns UTF-8 `DUPLICATE-A` and has the User Description
+`Duplicate A`; the second returns `DUPLICATE-B` and has `Duplicate B`. The
+layout is legal but hostile: a client that keys services or characteristics
+by UUID alone confuses the instances. The original HIL service is unchanged,
+and Zephyr emits Service Changed as for the auxiliary service.
+
 ## 3. State value
 
 The state characteristic returns 16 bytes:
@@ -134,6 +143,7 @@ The state characteristic returns 16 bytes:
 - Armed read and write faults: cleared
 - Notify-on-subscribe plan: cleared
 - HID service: removed
+- Duplicate-UUID service: removed
 - Bonding: refused again; existing bonds are deleted, which drops a connection to a bonded peer
 - Advertising pause: ended; advertising resumes at once when not connected
 - Auxiliary service: removed through delayed work
