@@ -49,9 +49,15 @@ jobs:
           west zephyr-export
 
       - name: Install Zephyr SDK (arm-zephyr-eabi)
+        # west asks the GitHub API for the SDK releases. Unauthenticated, that
+        # shares the runner IP's rate limit and fails with 403 when it is
+        # spent; the job token has its own, higher limit.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd .zephyr-workspace/zephyr
-          west sdk install --gnu-toolchains arm-zephyr-eabi
+          west sdk install --gnu-toolchains arm-zephyr-eabi \
+            --personal-access-token "$GH_TOKEN"
           west sdk list
 
       - name: Build nrf52dk/nrf52832 firmware
